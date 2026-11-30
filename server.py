@@ -4567,6 +4567,79 @@ def agent_log(current_user: dict = Depends(get_club_user)):
     """What the assistant did for me (confirmed actions)."""
     return list(db.agent_actions.find({"user_id": current_user["id"]}, {"_id": 0}).sort("created_at", -1).limit(50))
 
+# ---- Mentor voice (Etapa 2): Google Cloud TTS proxy, per-member male/female choice ----
+GOOGLE_TTS_API_KEY = os.environ.get("GOOGLE_TTS_API_KEY", "")
+MENTOR_VOICES = {   # persona -> Chirp3-HD voice name (same persona exists in ro-RO and en-US)
+    "male": os.environ.get("MENTOR_VOICE_MALE", "Puck"),
+    "female": os.environ.get("MENTOR_VOICE_FEMALE", "Aoede"),
+}
+_TTS_CACHE = {}          # sha1(voice|text) -> mp3 bytes (in-memory, per worker)
+_TTS_CACHE_MAX = 300
+_TTS_RATE = {}
+_RO_HINT = _re_agent.compile(r"[ăâîșşțţ]|\b(și|sau|este|sunt|pentru|care|cu|din|la|în|nu|vrei|poți|eveniment)\b", _re_agent.I)
+
+def _tts_normalize(t: str) -> str:
+    t = _re_agent.sub(r"\bRON\b", "lei", t or "")
+    t = t.replace("·", ", ").replace("•", ", ")
+    t = _re_agent.sub(r"https?://\S+", "", t)
+    return t.strip()
+
+class VoicePref(BaseModel):
+    voice: str   # "male" | "female"
+
+@api_router.get("/concierge/voice")
+def get_voice_pref(current_user: dict = Depends(get_club_user)):
+    return {"voice": current_user.get("assistant_voice") or "male", "tts_enabled": bool(GOOGLE_TTS_API_KEY)}
+
+@api_router.put("/concierge/voice")
+def set_voice_pref(data: VoicePref, current_user: dict = Depends(get_club_user)):
+    v = "female" if data.voice == "female" else "male"
+    db.users.update_one({"id": current_user["id"]}, {"$set": {"assistant_voice": v}})
+    return {"voice": v}
+
+class TtsBody(BaseModel):
+    text: str
+
+@api_router.post("/concierge/tts")
+def concierge_tts(data: TtsBody, current_user: dict = Depends(get_club_user)):
+    """Speak a Mentor answer with the member's chosen voice. 503 if TTS isn't configured (app falls back to the browser voice)."""
+    from fastapi import Response
+    import hashlib
+    if not GOOGLE_TTS_API_KEY:
+        raise HTTPException(status_code=503, detail="TTS not configured")
+    raw = (data.text or "").strip()[:1500]
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty text")
+    now = datetime.utcnow().timestamp()
+    ts = [x for x in _TTS_RATE.get(current_user["id"], []) if now - x < 60]
+    if len(ts) >= 20:
+        raise HTTPException(status_code=429, detail="Too many requests")
+    _TTS_RATE[current_user["id"]] = ts + [now]
+    persona = MENTOR_VOICES.get(current_user.get("assistant_voice") or "male", MENTOR_VOICES["male"])
+    lang = "ro-RO" if _RO_HINT.search(raw) else "en-US"
+    text = _tts_normalize(raw)
+    voice = f"{lang}-Chirp3-HD-{persona}"
+    key = hashlib.sha1(f"{voice}|{text}".encode()).hexdigest()
+    audio = _TTS_CACHE.get(key)
+    if audio is None:
+        body = {"input": {"text": text}, "voice": {"languageCode": lang, "name": voice},
+                "audioConfig": {"audioEncoding": "MP3"}}
+        try:
+            req = urllib.request.Request(
+                "https://texttospeech.googleapis.com/v1/text:synthesize?key=" + GOOGLE_TTS_API_KEY,
+                data=_json.dumps(body).encode(),
+                headers={"content-type": "application/json", "User-Agent": "peers-networth/1.0"}, method="POST")
+            out = _json.loads(urllib.request.urlopen(req, timeout=30).read().decode())
+            audio = base64.b64decode(out["audioContent"])
+        except Exception as e:
+            logger.warning("TTS failed: %s", e)
+            raise HTTPException(status_code=502, detail="TTS failed")
+        if len(_TTS_CACHE) >= _TTS_CACHE_MAX:
+            _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
+        _TTS_CACHE[key] = audio
+        db.tts_log.insert_one({"user_id": current_user["id"], "chars": len(text), "voice": voice, "created_at": datetime.utcnow()})
+    return Response(content=audio, media_type="audio/mpeg", headers={"Cache-Control": "private, max-age=3600"})
+
 @api_router.get("/home/for-you")
 def home_for_you(current_user: dict = Depends(get_current_user)):
     """Personalized bundles for the Home rail: people to meet + topics to follow."""
