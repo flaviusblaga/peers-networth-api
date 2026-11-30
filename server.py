@@ -4122,7 +4122,7 @@ def concierge_feedback(data: ConciergeFeedback, current_user: dict = Depends(get
 # Anything that changes state is only PROPOSED (stored in agent_pending) and runs only when the
 # member presses "Confirmă" in the app (/concierge/agent/actions/{id}/confirm). It never sends DMs.
 import re as _re_agent
-AGENT_NAME = os.environ.get("PEERS_AGENT_NAME", "Concierge")
+AGENT_NAME = os.environ.get("PEERS_AGENT_NAME", "Mentor")
 _AGENT_RATE = {}            # user_id -> [timestamps]  (in-memory, per worker)
 _AGENT_RATE_MAX = 8         # requests per minute per member
 _AGENT_MAX_STEPS = 6        # tool-loop iterations per question
