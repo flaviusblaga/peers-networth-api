@@ -397,6 +397,40 @@ api_router = APIRouter(prefix="/api")
 # Admin emails - these users will automatically be admins
 ADMIN_EMAILS = ["flaviusblaga@gmail.com"]
 
+# ==================== NUMĂR DE MEMBRU ====================
+# Numerele se dau o singură dată, în ordinea înscrierii (fondatorul = 1), și nu se refolosesc
+# (contorul din db.counters doar crește, chiar dacă un cont e șters). Conturile de test nu primesc număr.
+FOUNDER_EMAIL = ADMIN_EMAILS[0]
+
+def _is_test_account(u: dict) -> bool:
+    em = (u.get("email") or "").lower()
+    return u.get("invite_source") == "test-seed" or em.endswith("@peers.test") or em.endswith("@example.com")
+
+def _sync_member_counter():
+    top = db.users.find_one({"member_no": {"$type": "number"}}, sort=[("member_no", -1)], projection={"member_no": 1})
+    mx = int(top["member_no"]) if top else 0
+    db.counters.update_one({"_id": "member_no"}, {"$max": {"seq": mx}}, upsert=True)
+    return mx
+
+def _next_member_no() -> int:
+    from pymongo import ReturnDocument
+    _sync_member_counter()
+    doc = db.counters.find_one_and_update({"_id": "member_no"}, {"$inc": {"seq": 1}},
+                                          upsert=True, return_document=ReturnDocument.AFTER)
+    return int(doc["seq"])
+
+def _ensure_member_numbers() -> int:
+    """Idempotent: dă numere membrilor reali care nu au. Prima rulare: fondatorul primește 1."""
+    _sync_member_counter()
+    missing = [u for u in db.users.find({"member_no": {"$exists": False}},
+                                         {"id": 1, "email": 1, "created_at": 1, "invite_source": 1, "_id": 0})
+               if not _is_test_account(u)]
+    missing.sort(key=lambda u: (0 if (u.get("email") or "").lower() == FOUNDER_EMAIL else 1,
+                                u.get("created_at") or datetime.max))
+    for u in missing:
+        db.users.update_one({"id": u["id"], "member_no": {"$exists": False}}, {"$set": {"member_no": _next_member_no()}})
+    return len(missing)
+
 # ==================== MODELS ====================
 
 class UserBase(BaseModel):
@@ -458,6 +492,7 @@ class UserResponse(UserBase):
     is_blocked: bool = False
     membership_tier: str = "online"   # "online" | "club"
     badge: str = ""   # "" | "founder" | "cofounder" | "sbe"
+    member_no: Optional[int] = None  # numărul de membru (ordinea înscrierii), afișat pe card
     suspended_until: Optional[datetime] = None  # moderator temporary suspension (populated only in admin/me)
     warnings: List[dict] = []  # moderator warnings (populated only in admin/me)
     rel: Optional[str] = None  # relation to current viewer in /users list: "pending_out" | "pending_in" | "connected"
@@ -643,6 +678,7 @@ class AdminUserUpdate(BaseModel):
     new_password: Optional[str] = None  # admin forced password reset
     membership_tier: Optional[str] = None  # "online" | "club"
     badge: Optional[str] = None  # "" | founder | cofounder | sbe
+    member_no: Optional[int] = None  # corecție manuală a numărului de membru (unic)
 
 # ==================== HELPERS ====================
 
@@ -808,6 +844,8 @@ def register(user_data: UserCreate, request: Request):
         "invite_source": used_source,
         "created_at": datetime.utcnow()
     }
+    if not _is_test_account(user_dict):
+        user_dict["member_no"] = _next_member_no()
 
     db.users.insert_one(user_dict)
     
@@ -832,7 +870,8 @@ def register(user_data: UserCreate, request: Request):
             is_admin=is_admin,
             is_blocked=False,
             membership_tier="online",
-            badge=""
+            badge="",
+            member_no=user_dict.get("member_no")
         )
     )
 
@@ -875,6 +914,7 @@ def login(credentials: UserLogin, request: Request):
             is_moderator=bool(user.get("is_moderator") or is_admin),
             is_blocked=user.get("is_blocked", False),
             membership_tier=user.get("membership_tier", "online"),
+            member_no=user.get("member_no"),
             badge=user.get("badge", "")
         )
     )
@@ -968,6 +1008,7 @@ def get_me(current_user: dict = Depends(get_current_user)):
         is_moderator=bool(current_user.get("is_moderator") or is_admin),
         is_blocked=current_user.get("is_blocked", False),
         membership_tier=current_user.get("membership_tier", "online"),
+        member_no=current_user.get("member_no"),
         badge=current_user.get("badge", "")
     )
 
@@ -1008,6 +1049,7 @@ def update_me(update_data: UserUpdate, current_user: dict = Depends(get_current_
         is_moderator=bool(updated_user.get("is_moderator") or is_admin),
         is_blocked=updated_user.get("is_blocked", False),
         membership_tier=updated_user.get("membership_tier", "online"),
+        member_no=updated_user.get("member_no"),
         badge=updated_user.get("badge", "")
     )
 
@@ -1974,6 +2016,7 @@ def get_user(user_id: str, current_user: dict = Depends(get_current_user)):
         avatar=user.get("avatar"),
         is_admin=user.get("is_admin", False) or user.get("email") in ADMIN_EMAILS,
         membership_tier=user.get("membership_tier", "online"),
+        member_no=user.get("member_no"),
         badge=user.get("badge", ""),
         can_help_with=user.get("can_help_with", []),
         wins=user.get("wins", []),
@@ -3244,6 +3287,7 @@ def get_all_users_admin(admin_user: dict = Depends(get_admin_user)):
             is_moderator=bool(user.get("is_moderator")),
             is_blocked=user.get("is_blocked", False),
             membership_tier=user.get("membership_tier", "online"),
+            member_no=user.get("member_no"),
             badge=user.get("badge", ""),
             suspended_until=user.get("suspended_until"),
             warnings=[{k: v for k, v in (w or {}).items() if k != "_id"} for w in (user.get("warnings") or [])]
@@ -3272,6 +3316,12 @@ def update_user_admin(user_id: str, update_data: AdminUserUpdate, admin_user: di
         update_dict["membership_tier"] = tier
     if update_data.badge is not None:
         update_dict["badge"] = update_data.badge if update_data.badge in ("founder", "cofounder", "sbe") else ""
+    if update_data.member_no is not None:
+        if update_data.member_no < 1:
+            raise HTTPException(status_code=400, detail="Member number must be ≥ 1")
+        if db.users.find_one({"member_no": update_data.member_no, "id": {"$ne": user_id}}):
+            raise HTTPException(status_code=409, detail="Member number already in use")
+        update_dict["member_no"] = update_data.member_no
     if update_data.new_password:
         # Admin forced reset: hash new password, invalidate any pending email reset code
         update_dict["password_hash"] = get_password_hash(update_data.new_password)
@@ -3281,8 +3331,16 @@ def update_user_admin(user_id: str, update_data: AdminUserUpdate, admin_user: di
 
     if update_dict:
         db.users.update_one({"id": user_id}, {"$set": update_dict})
+        if "member_no" in update_dict:
+            _sync_member_counter()
 
     return {"message": "User updated successfully"}
+
+
+@api_router.post("/admin/member-numbers/backfill")
+def backfill_member_numbers(admin_user: dict = Depends(get_admin_user)):
+    assigned = _ensure_member_numbers()
+    return {"assigned": assigned, "max": _sync_member_counter()}
 
 @api_router.delete("/admin/users/{user_id}")
 def delete_user_admin(user_id: str, admin_user: dict = Depends(get_admin_user)):
@@ -4848,6 +4906,17 @@ logger = logging.getLogger(__name__)
 ensure_indexes()
 _seed_topics_if_empty()
 _seed_tracks_if_empty()
+
+def _member_numbers_at_startup():
+    try:
+        n = _ensure_member_numbers()
+        if n:
+            logging.getLogger(__name__).info("member numbers assigned: %s", n)
+    except Exception as e:  # non-fatal: numerele se pot da și din /admin/member-numbers/backfill
+        logging.getLogger(__name__).warning("member number backfill failed: %s", e)
+
+import threading as _threading
+_threading.Thread(target=_member_numbers_at_startup, daemon=True).start()
 
 @app.on_event("shutdown")
 def shutdown_db_client():
