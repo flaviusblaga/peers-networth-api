@@ -712,6 +712,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
     if user.get("is_blocked", False):
         raise HTTPException(status_code=403, detail="Account is blocked")
     _enforce_billing(user)
+    _billing_cycle_maybe()
     return user
 
 # ==================== BILLING: proba 14 zile + plata factura ====================
@@ -732,9 +733,13 @@ def _billing_public(u: dict) -> Optional[dict]:
     if not b:
         return None
     out = {k: b.get(k) for k in ("status", "plan_months", "access_started_at", "due_at",
-                                 "paid_at", "paid_until", "invoice_no", "deactivated_at")}
-    if out.get("status") == "trial" and b.get("due_at") and b["due_at"] < datetime.utcnow():
+                                 "paid_at", "paid_until", "invoice_no", "deactivated_at",
+                                 "period_start", "expired_at", "reminded_10_at", "reminded_2_at")}
+    now = datetime.utcnow()
+    if out.get("status") == "trial" and b.get("due_at") and b["due_at"] < now:
         out["status"] = "deactivated"   # afisare corecta si inainte de verificarea lenesa
+    if out.get("status") == "paid" and b.get("paid_until") and b["paid_until"] < now:
+        out["status"] = "expired"
     return out
 
 def _billing_unpaid_message(u: dict) -> str:
@@ -758,13 +763,134 @@ def _enforce_billing(user: dict):
         b["deactivated_at"] = now
         user["billing"] = b
         st = "deactivated"
+    if st == "paid" and b.get("paid_until") and b["paid_until"] < datetime.utcnow():
+        _expire_subscription(user)
+        st = "expired"
     if st == "deactivated":
         raise HTTPException(status_code=403, detail=_billing_unpaid_message(user))
+    if st == "expired":
+        raise HTTPException(status_code=403, detail=_billing_expired_message(user))
+
+def _billing_expired_message(u: dict) -> str:
+    if (u.get("language") or "ro") == "en":
+        return (f"{BILLING_MARKER}: Your Peers subscription has ended. Nothing was deleted: "
+                f"once the renewal invoice is paid, your access comes back right away.")
+    return (f"{BILLING_MARKER}: Abonamentul tău Peers s-a încheiat. Nu s-a șters nimic: "
+            f"după plata facturii de reînnoire, accesul revine imediat.")
+
+def _expire_subscription(user: dict, notify: bool = True):
+    """Abonament platit ajuns la paid_until -> status expired (contul ramane; doar accesul se opreste)."""
+    now = datetime.utcnow()
+    r = db.users.update_one({"id": user["id"], "billing.status": "paid"},
+                            {"$set": {"billing.status": "expired", "billing.expired_at": now}})
+    b = user.get("billing") or {}
+    b["status"] = "expired"
+    b["expired_at"] = now
+    user["billing"] = b
+    if notify and r.modified_count:
+        _billing_notice(user, "expired")
 
 def _billing_visible_q() -> dict:
-    """Filtru Mongo: ascunde din liste conturile dezactivate sau cu proba expirata neplatita."""
-    return {"$nor": [{"billing.status": "deactivated"},
-                     {"billing.status": "trial", "billing.due_at": {"$lt": datetime.utcnow()}}]}
+    """Filtru Mongo: ascunde din liste conturile dezactivate, expirate sau cu termen depasit."""
+    now = datetime.utcnow()
+    return {"$nor": [{"billing.status": {"$in": ["deactivated", "expired"]}},
+                     {"billing.status": "trial", "billing.due_at": {"$lt": now}},
+                     {"billing.status": "paid", "billing.paid_until": {"$lt": now}}]}
+
+def _billing_notice(u: dict, kind: str):
+    """Emailuri catre membru SI admin: kind = r10 | r2 (reminder inainte de expirare) | expired."""
+    b = u.get("billing") or {}
+    end = b["paid_until"].strftime("%d.%m.%Y") if b.get("paid_until") else ""
+    name = u.get("name", "")
+    plan = (("Club" if u.get("membership_tier") == "club" else "Online")
+            + (f" · {b['plan_months']} luni" if b.get("plan_months") else ""))
+    days = {"r10": 10, "r2": 2}.get(kind)
+    ro = (u.get("language") or "ro") != "en"
+    if kind == "expired":
+        m_subj = "Abonamentul tău Peers s-a încheiat" if ro else "Your Peers subscription has ended"
+        m_body = (f"Abonamentul tău ({esc(plan)}) s-a încheiat pe <b>{end}</b>, iar accesul s-a oprit. "
+                  f"Contul și datele tale rămân neatinse. Imediat ce factura de reînnoire e plătită, "
+                  f"accesul revine." if ro else
+                  f"Your subscription ({esc(plan)}) ended on <b>{end}</b> and access has stopped. "
+                  f"Your account and data stay untouched. As soon as the renewal invoice is paid, access comes back.")
+        a_subj = f"Peers: abonament expirat — {name}"
+        a_body = (f"Abonamentul lui <b>{esc(name)}</b> ({esc(u.get('email', ''))}, {esc(plan)}) s-a încheiat pe {end}. "
+                  f"Accesul s-a oprit automat; contul NU s-a șters. Reactivezi cu „Marchează plătit” din Admin → Utilizatori.")
+    else:
+        m_subj = (f"Abonamentul tău Peers se încheie în {days} zile" if ro
+                  else f"Your Peers subscription ends in {days} days")
+        m_body = (f"Abonamentul tău ({esc(plan)}) se încheie pe <b>{end}</b>. Ca să continui fără întrerupere, "
+                  f"îți trimitem factura de reînnoire; după plată, accesul merge mai departe. "
+                  f"Dacă ai întrebări, răspunde la acest email." if ro else
+                  f"Your subscription ({esc(plan)}) ends on <b>{end}</b>. To keep going without a break, we will send "
+                  f"you the renewal invoice; once it is paid, your access carries on. Questions? Just reply to this email.")
+        a_subj = f"Peers: {name} — abonamentul expiră în {days} zile ({end})"
+        a_body = (f"Abonamentul lui <b>{esc(name)}</b> ({esc(u.get('email', ''))}, {esc(plan)}) se încheie pe <b>{end}</b> "
+                  f"(în {days} zile). Emite factura de reînnoire; după plată apasă „Marchează plătit” în Admin → Utilizatori. "
+                  f"Dacă nu e plătită până atunci, accesul se oprește automat (contul nu se șterge).")
+    try:
+        _send_email(u["email"], m_subj,
+            f"""<div style="font-family:-apple-system,sans-serif;max-width:480px;margin:0 auto;padding:20px">
+            <h2 style="color:#00BCD4">Peers</h2><p>{'Bună' if ro else 'Hi'} {esc((name.split() or [''])[0])},</p>
+            <p>{m_body}</p><p style="color:#888;font-size:12px">— Peers by NetWorth</p></div>""",
+            from_email=MEMBERS_EMAIL)
+    except Exception as e:
+        logging.getLogger("billing").warning(f"member notice {kind} failed: {e}")
+    try:
+        to = ADMIN_NOTIFY_EMAIL or (ADMIN_EMAILS[0] if ADMIN_EMAILS else "")
+        if to:
+            _send_email(to, a_subj,
+                f"""<div style="font-family:-apple-system,sans-serif;max-width:520px;margin:0 auto;padding:20px">
+                <h2 style="color:#00BCD4">{'Abonament expirat' if kind == 'expired' else f'Reminder {days} zile'}</h2>
+                <p>{a_body}</p></div>""")
+    except Exception as e:
+        logging.getLogger("billing").warning(f"admin notice {kind} failed: {e}")
+
+def _run_billing_cycle() -> dict:
+    """Idempotent: trimite reminderele de 10 si 2 zile si expira abonamentele ajunse la termen.
+    Fiecare email pleaca o singura data (marcaj reminded_10_at / reminded_2_at / expired_at)."""
+    now = datetime.utcnow()
+    sent = {"r10": 0, "r2": 0, "expired": 0, "trial_deactivated": 0}
+    for u in db.users.find({"billing.status": "paid", "billing.paid_until": {"$ne": None}}):
+        if _is_admin_account(u):
+            continue
+        b = u["billing"]
+        left = b["paid_until"] - now
+        if left.total_seconds() <= 0:
+            _expire_subscription(u)
+            sent["expired"] += 1
+        elif left <= timedelta(days=2):
+            if not b.get("reminded_2_at"):
+                db.users.update_one({"id": u["id"]}, {"$set": {"billing.reminded_2_at": now,
+                                    "billing.reminded_10_at": b.get("reminded_10_at") or now}})
+                _billing_notice(u, "r2")
+                sent["r2"] += 1
+        elif left <= timedelta(days=10):
+            if not b.get("reminded_10_at"):
+                db.users.update_one({"id": u["id"]}, {"$set": {"billing.reminded_10_at": now}})
+                _billing_notice(u, "r10")
+                sent["r10"] += 1
+    # probele neplatite: le marcam dezactivate si fara login (lista admin corecta)
+    r = db.users.update_many({"billing.status": "trial", "billing.due_at": {"$lt": now}},
+                             {"$set": {"billing.status": "deactivated", "billing.deactivated_at": now}})
+    sent["trial_deactivated"] = r.modified_count
+    return sent
+
+_billing_cycle_last = {"t": 0.0}
+
+def _billing_cycle_maybe():
+    """Rulare oportunista (max o data la 6h) la orice cerere autentificata, ca plasa de siguranta
+    pe langa programarea zilnica /api/cron/billing. Ruleaza in fundal, nu intarzie cererea."""
+    if time.time() - _billing_cycle_last["t"] < 6 * 3600:
+        return
+    _billing_cycle_last["t"] = time.time()
+    import threading
+    def _go():
+        try:
+            _run_billing_cycle()
+        except Exception as e:
+            logging.getLogger("billing").warning(f"billing cycle failed: {e}")
+    threading.Thread(target=_go, daemon=True).start()
 
 def _plan_from_label(label: str):
     """Din eticheta planului ales in cerere ('Online — 3 luni', 'Club — SuperBrain') -> (tier, luni)."""
@@ -3442,15 +3568,28 @@ def admin_billing(user_id: str, data: BillingAction, admin_user: dict = Depends(
         b["invoice_no"] = data.invoice_no.strip()[:60]
     a = data.action
     if a == "mark_paid":
-        start = b.get("access_started_at") or now
-        b.update(status="paid", paid_at=now, deactivated_at=None, access_started_at=start)
+        prev_end = b.get("paid_until")
+        if prev_end:
+            # reinnoire: perioada noua continua din capatul celei vechi (sau de azi, daca a expirat de mult)
+            start = prev_end if prev_end > now - timedelta(days=TRIAL_DAYS) else now
+        else:
+            start = b.get("access_started_at") or now   # prima plata: perioada curge de la activarea accesului
+        b.setdefault("access_started_at", start)
+        b.update(status="paid", paid_at=now, deactivated_at=None, expired_at=None,
+                 period_start=start, reminded_10_at=None, reminded_2_at=None)
         months = b.get("plan_months")
         b["paid_until"] = (start + timedelta(days=round(30.44 * months))) if months else None
     elif a == "extend":
         days = max(1, min(int(data.days or 7), 60))
-        base = b.get("due_at") if b.get("due_at") and b["due_at"] > now else now
-        b.update(status="trial", due_at=base + timedelta(days=days), deactivated_at=None)
-        b.setdefault("access_started_at", now)
+        if b.get("status") in ("paid", "expired") and b.get("paid_until"):
+            # amanare la final de abonament: muta data de sfarsit, remindere de la capat
+            base = b["paid_until"] if b["paid_until"] > now else now
+            b.update(status="paid", paid_until=base + timedelta(days=days), expired_at=None,
+                     reminded_10_at=None, reminded_2_at=None)
+        else:
+            base = b.get("due_at") if b.get("due_at") and b["due_at"] > now else now
+            b.update(status="trial", due_at=base + timedelta(days=days), deactivated_at=None)
+            b.setdefault("access_started_at", now)
     elif a == "start_trial":
         b = {**_new_trial(b.get("plan_months")), "invoice_no": b.get("invoice_no", "")}
     elif a == "exempt":
@@ -3459,12 +3598,32 @@ def admin_billing(user_id: str, data: BillingAction, admin_user: dict = Depends(
     elif a == "deactivate":
         b["status"] = "deactivated"
         b["deactivated_at"] = now
+    elif a == "set_months":
+        if data.plan_months not in (3, 6, 12):
+            raise HTTPException(status_code=400, detail="plan_months must be 3, 6 or 12")
+        if b.get("status") == "paid" and b.get("period_start"):
+            b["paid_until"] = b["period_start"] + timedelta(days=round(30.44 * data.plan_months))
+            b["reminded_10_at"] = None
+            b["reminded_2_at"] = None
     else:
         raise HTTPException(status_code=400, detail="Unknown action")
     db.users.update_one({"id": user_id}, {"$set": {"billing": b}})
     _mod_log(admin_user, f"billing_{a}", "user", user_id, u.get("name", ""),
              (f"factura {b.get('invoice_no')}" if b.get("invoice_no") else ""))
     return {"billing": _billing_public({**u, "billing": b})}
+
+@api_router.get("/cron/billing")
+def cron_billing():
+    """Programare zilnica (cron). Idempotenta: un al doilea apel in aceeasi zi nu mai trimite nimic,
+    deci nu are nevoie de cheie; nu intoarce date despre membri."""
+    _billing_cycle_last["t"] = time.time()
+    _run_billing_cycle()
+    return {"ok": True}
+
+@api_router.post("/admin/billing/run")
+def admin_billing_run(admin_user: dict = Depends(get_admin_user)):
+    """Rulare manuala din Admin; intoarce cate emailuri/expirari a facut."""
+    return _run_billing_cycle()
 
 def _notify_trial_started(u: dict):
     """Anunta adminul ca a pornit o proba (de emis factura azi) si trimite membrului termenul."""
