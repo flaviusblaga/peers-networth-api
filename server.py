@@ -24,6 +24,7 @@ import urllib.request
 import urllib.error
 import json as _json
 import html
+import re as _re_billing
 
 def esc(s):
     """HTML-escape a value for safe interpolation into email/HTML templates."""
@@ -495,6 +496,7 @@ class UserResponse(UserBase):
     member_no: Optional[int] = None  # numărul de membru (ordinea înscrierii), afișat pe card
     suspended_until: Optional[datetime] = None  # moderator temporary suspension (populated only in admin/me)
     warnings: List[dict] = []  # moderator warnings (populated only in admin/me)
+    billing: Optional[dict] = None  # proba/plata (populat doar in login/me/admin)
     rel: Optional[str] = None  # relation to current viewer in /users list: "pending_out" | "pending_in" | "connected"
 
 class TokenResponse(BaseModel):
@@ -709,7 +711,75 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
         raise HTTPException(status_code=401, detail="User not found")
     if user.get("is_blocked", False):
         raise HTTPException(status_code=403, detail="Account is blocked")
+    _enforce_billing(user)
     return user
+
+# ==================== BILLING: proba 14 zile + plata factura ====================
+# Decizie fondator 19.12.2026: in app nu se plateste nimic. Factura se emite manual
+# in ziua activarii accesului; membrul are 14 zile de proba SI de plata.
+# Neplatit in 14 zile -> contul se DEZACTIVEAZA (nu se sterge; stergerea o face adminul).
+# user["billing"] = {status: trial|paid|deactivated|exempt, plan_months, access_started_at,
+#                    due_at, paid_at, paid_until, invoice_no, deactivated_at}
+# Lipsa campului = fara facturare (conturi vechi, admini, invitatii fara facturare).
+TRIAL_DAYS = 14
+BILLING_MARKER = "BILLING_UNPAID"
+
+def _is_admin_account(u: dict) -> bool:
+    return bool(u.get("is_admin") or u.get("email") in ADMIN_EMAILS)
+
+def _billing_public(u: dict) -> Optional[dict]:
+    b = u.get("billing")
+    if not b:
+        return None
+    out = {k: b.get(k) for k in ("status", "plan_months", "access_started_at", "due_at",
+                                 "paid_at", "paid_until", "invoice_no", "deactivated_at")}
+    if out.get("status") == "trial" and b.get("due_at") and b["due_at"] < datetime.utcnow():
+        out["status"] = "deactivated"   # afisare corecta si inainte de verificarea lenesa
+    return out
+
+def _billing_unpaid_message(u: dict) -> str:
+    if (u.get("language") or "ro") == "en":
+        return (f"{BILLING_MARKER}: Your Peers account is deactivated because the invoice was not paid "
+                f"within the {TRIAL_DAYS}-day trial. Nothing was deleted. Write to us to reactivate it.")
+    return (f"{BILLING_MARKER}: Contul tău Peers este dezactivat pentru că factura nu a fost plătită în cele "
+            f"{TRIAL_DAYS} zile de probă. Nu s-a șters nimic. Scrie-ne ca să-l reactivăm.")
+
+def _enforce_billing(user: dict):
+    """Dezactiveaza (lenes, la prima cerere dupa termen) si blocheaza accesul contului neplatit."""
+    if _is_admin_account(user):
+        return
+    b = user.get("billing") or {}
+    st = b.get("status")
+    if st == "trial" and b.get("due_at") and b["due_at"] < datetime.utcnow():
+        now = datetime.utcnow()
+        db.users.update_one({"id": user["id"], "billing.status": "trial"},
+                            {"$set": {"billing.status": "deactivated", "billing.deactivated_at": now}})
+        b["status"] = "deactivated"
+        b["deactivated_at"] = now
+        user["billing"] = b
+        st = "deactivated"
+    if st == "deactivated":
+        raise HTTPException(status_code=403, detail=_billing_unpaid_message(user))
+
+def _billing_visible_q() -> dict:
+    """Filtru Mongo: ascunde din liste conturile dezactivate sau cu proba expirata neplatita."""
+    return {"$nor": [{"billing.status": "deactivated"},
+                     {"billing.status": "trial", "billing.due_at": {"$lt": datetime.utcnow()}}]}
+
+def _plan_from_label(label: str):
+    """Din eticheta planului ales in cerere ('Online — 3 luni', 'Club — SuperBrain') -> (tier, luni)."""
+    t = (label or "").lower()
+    if "club" in t:
+        return "club", 12
+    m = _re_billing.search(r"(\d+)", t)
+    months = int(m.group(1)) if m and int(m.group(1)) in (3, 6, 12) else None
+    return "online", months
+
+def _new_trial(plan_months=None) -> dict:
+    now = datetime.utcnow()
+    return {"status": "trial", "plan_months": plan_months, "access_started_at": now,
+            "due_at": now + timedelta(days=TRIAL_DAYS), "paid_at": None, "paid_until": None,
+            "invoice_no": "", "deactivated_at": None}
 
 def get_admin_user(current_user: dict = Depends(get_current_user)):
     """Verify user is an admin"""
@@ -794,6 +864,7 @@ def register(user_data: UserCreate, request: Request):
         raise HTTPException(status_code=400, detail="Email already registered")
 
     # Invite code required (admins exempt)
+    used_inv = None
     used_code = None
     used_source = ""
     if user_data.email not in ADMIN_EMAILS:
@@ -811,6 +882,7 @@ def register(user_data: UserCreate, request: Request):
         )
         used_code = code
         used_source = inv.get("note", "")
+        used_inv = inv
     else:
         used_source = "admin"
     
@@ -831,7 +903,7 @@ def register(user_data: UserCreate, request: Request):
         "language": user_data.language or "en",
         "is_admin": is_admin,
         "is_blocked": False,
-        "membership_tier": "online",
+        "membership_tier": (used_inv or {}).get("tier") if (used_inv or {}).get("tier") in ("online", "club") else "online",
         "badge": "",
         "can_help_with": [],
         "wins": [],
@@ -846,8 +918,12 @@ def register(user_data: UserCreate, request: Request):
     }
     if not _is_test_account(user_dict):
         user_dict["member_no"] = _next_member_no()
+    if used_inv and used_inv.get("billing") and not is_admin:
+        user_dict["billing"] = _new_trial(used_inv.get("period_months"))
 
     db.users.insert_one(user_dict)
+    if user_dict.get("billing"):
+        _notify_trial_started(user_dict)
     
     # Create token
     access_token = create_access_token({"sub": user_id})
@@ -869,9 +945,10 @@ def register(user_data: UserCreate, request: Request):
             connections_count=0,
             is_admin=is_admin,
             is_blocked=False,
-            membership_tier="online",
+            membership_tier=user_dict["membership_tier"],
             badge="",
-            member_no=user_dict.get("member_no")
+            member_no=user_dict.get("member_no"),
+            billing=_billing_public(user_dict)
         )
     )
 
@@ -883,7 +960,10 @@ def login(credentials: UserLogin, request: Request):
     user = db.users.find_one({"email": (credentials.email or "").strip().lower()})
     if not user or not verify_password(credentials.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    
+    if user.get("is_blocked", False):
+        raise HTTPException(status_code=403, detail="Account is blocked")
+    _enforce_billing(user)
+
     access_token = create_access_token({"sub": user["id"]})
     connections_count = get_connections_count(user["id"])
     is_admin = user.get("is_admin", False) or user.get("email") in ADMIN_EMAILS
@@ -915,7 +995,8 @@ def login(credentials: UserLogin, request: Request):
             is_blocked=user.get("is_blocked", False),
             membership_tier=user.get("membership_tier", "online"),
             member_no=user.get("member_no"),
-            badge=user.get("badge", "")
+            badge=user.get("badge", ""),
+            billing=_billing_public(user)
         )
     )
 
@@ -1009,7 +1090,8 @@ def get_me(current_user: dict = Depends(get_current_user)):
         is_blocked=current_user.get("is_blocked", False),
         membership_tier=current_user.get("membership_tier", "online"),
         member_no=current_user.get("member_no"),
-        badge=current_user.get("badge", "")
+        badge=current_user.get("badge", ""),
+        billing=_billing_public(current_user)
     )
 
 @api_router.put("/auth/me", response_model=UserResponse)
@@ -1588,10 +1670,12 @@ def approve_application(app_id: str, admin_user: dict = Depends(get_admin_user))
     # Generate a single-use invite code tied to this application
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     code = "".join(secrets.choice(alphabet) for _ in range(8))
+    tier, months = _plan_from_label(a.get("plan", ""))
     db.invite_codes.insert_one({
         "code": code, "active": True, "max_uses": 1, "used_count": 0, "used_by": [],
         "note": f"application:{a['email']}", "created_by": admin_user["email"],
         "created_at": datetime.utcnow(),
+        "tier": tier, "period_months": months, "billing": True,
     })
     db.applications.update_one({"id": app_id}, {"$set": {
         "status": "approved", "invite_code": code,
@@ -1604,6 +1688,7 @@ def approve_application(app_id: str, admin_user: dict = Depends(get_admin_user))
         <h2 style="color:#00BCD4">Welcome to Peers</h2>
         <p>Hi {esc(first)},</p>
         <p>Your membership application has been approved. Use the invite code below to create your account:</p>
+        <p style="font-size:14px;color:#333">Once your account is created you get <b>{TRIAL_DAYS} days to try Peers</b>. The invoice is issued the same day and is payable within those {TRIAL_DAYS} days. If you decide not to continue, just tell us and nothing is owed.</p>
         <p style="font-size:26px;font-weight:800;letter-spacing:3px;background:#f3f3f3;padding:14px;border-radius:12px;text-align:center;color:#0D0D0D">{code}</p>
         <p style="margin:20px 0"><a href="{APP_URL}/register" style="background:#00BCD4;color:#0D0D0D;padding:12px 24px;border-radius:12px;text-decoration:none;font-weight:700">Create your account</a></p>
         <p style="color:#888;font-size:12px">This code is for you and can be used once. — Peers by NetWorth</p></div>""",
@@ -1895,7 +1980,7 @@ def delete_intro(intro_id: str, current_user: dict = Depends(get_club_user)):
 
 @api_router.get("/users", response_model=List[UserResponse])
 def get_users(search: Optional[str] = None, current_user: dict = Depends(get_current_user)):
-    query = {"id": {"$ne": current_user["id"]}, "is_blocked": {"$ne": True}}
+    query = {"id": {"$ne": current_user["id"]}, "is_blocked": {"$ne": True}, **_billing_visible_q()}
     if search:
         query["$or"] = [
             {"name": {"$regex": search, "$options": "i"}},
@@ -3218,7 +3303,7 @@ def _run_weekly_digest(preview: bool = False):
             <p style="color:#888;font-size:12px">— Peers by NetWorth</p></div>""")
 
     active_users = list(db.users.find(
-        {"email": {"$ne": ""}, "is_blocked": {"$ne": True}},
+        {"email": {"$ne": ""}, "is_blocked": {"$ne": True}, **_billing_visible_q()},
         {"email": 1, "name": 1, "_id": 0},
     ).limit(1000))
     recipients = [u for u in active_users if (u.get("email") or "").strip()]
@@ -3290,7 +3375,8 @@ def get_all_users_admin(admin_user: dict = Depends(get_admin_user)):
             member_no=user.get("member_no"),
             badge=user.get("badge", ""),
             suspended_until=user.get("suspended_until"),
-            warnings=[{k: v for k, v in (w or {}).items() if k != "_id"} for w in (user.get("warnings") or [])]
+            warnings=[{k: v for k, v in (w or {}).items() if k != "_id"} for w in (user.get("warnings") or [])],
+            billing=_billing_public(user)
         ))
     return result
 
@@ -3337,6 +3423,89 @@ def update_user_admin(user_id: str, update_data: AdminUserUpdate, admin_user: di
     return {"message": "User updated successfully"}
 
 
+class BillingAction(BaseModel):
+    action: str                       # mark_paid | extend | exempt | start_trial | deactivate
+    days: Optional[int] = None        # pentru extend
+    invoice_no: Optional[str] = None
+    plan_months: Optional[int] = None
+
+@api_router.post("/admin/users/{user_id}/billing")
+def admin_billing(user_id: str, data: BillingAction, admin_user: dict = Depends(get_admin_user)):
+    u = db.users.find_one({"id": user_id})
+    if not u:
+        raise HTTPException(status_code=404, detail="User not found")
+    b = dict(u.get("billing") or {})
+    now = datetime.utcnow()
+    if data.plan_months in (3, 6, 12):
+        b["plan_months"] = data.plan_months
+    if data.invoice_no is not None:
+        b["invoice_no"] = data.invoice_no.strip()[:60]
+    a = data.action
+    if a == "mark_paid":
+        start = b.get("access_started_at") or now
+        b.update(status="paid", paid_at=now, deactivated_at=None, access_started_at=start)
+        months = b.get("plan_months")
+        b["paid_until"] = (start + timedelta(days=round(30.44 * months))) if months else None
+    elif a == "extend":
+        days = max(1, min(int(data.days or 7), 60))
+        base = b.get("due_at") if b.get("due_at") and b["due_at"] > now else now
+        b.update(status="trial", due_at=base + timedelta(days=days), deactivated_at=None)
+        b.setdefault("access_started_at", now)
+    elif a == "start_trial":
+        b = {**_new_trial(b.get("plan_months")), "invoice_no": b.get("invoice_no", "")}
+    elif a == "exempt":
+        b["status"] = "exempt"
+        b["deactivated_at"] = None
+    elif a == "deactivate":
+        b["status"] = "deactivated"
+        b["deactivated_at"] = now
+    else:
+        raise HTTPException(status_code=400, detail="Unknown action")
+    db.users.update_one({"id": user_id}, {"$set": {"billing": b}})
+    _mod_log(admin_user, f"billing_{a}", "user", user_id, u.get("name", ""),
+             (f"factura {b.get('invoice_no')}" if b.get("invoice_no") else ""))
+    return {"billing": _billing_public({**u, "billing": b})}
+
+def _notify_trial_started(u: dict):
+    """Anunta adminul ca a pornit o proba (de emis factura azi) si trimite membrului termenul."""
+    b = u.get("billing") or {}
+    due = b["due_at"].strftime("%d.%m.%Y") if b.get("due_at") else ""
+    plan = (("Club" if u.get("membership_tier") == "club" else "Online")
+            + (f" · {b['plan_months']} luni" if b.get("plan_months") else ""))
+    try:
+        to = ADMIN_NOTIFY_EMAIL or (ADMIN_EMAILS[0] if ADMIN_EMAILS else "")
+        if to:
+            _send_email(to, f"Peers: emite factura pentru {u.get('name', '')}",
+                f"""<div style="font-family:-apple-system,sans-serif;max-width:520px;margin:0 auto;padding:20px">
+                <h2 style="color:#00BCD4">Probă nouă pornită</h2>
+                <p><b>{esc(u.get('name', ''))}</b> ({esc(u.get('email', ''))}) și-a creat contul.</p>
+                <p>Abonament: <b>{esc(plan)}</b><br>Termen de plată: <b>{due}</b></p>
+                <p>Emite factura azi. Dacă nu e plătită până la {due}, contul se dezactivează automat.
+                Marchezi plata din Admin → Utilizatori.</p></div>""")
+    except Exception as e:
+        logging.getLogger("billing").warning(f"admin notify failed: {e}")
+    try:
+        ro = (u.get("language") or "ro") != "en"
+        if ro:
+            subj = "Bun venit în Peers — perioada de probă"
+            body = (f"Ai {TRIAL_DAYS} zile să încerci platforma. Factura o primești separat și se plătește "
+                    f"până la <b>{due}</b>. Dacă nu vrei să continui, răspunde-ne și nu datorezi nimic. "
+                    f"Dacă factura nu e plătită până atunci, contul se dezactivează (nu se șterge).")
+        else:
+            subj = "Welcome to Peers — your trial"
+            body = (f"You have {TRIAL_DAYS} days to try the platform. You will receive the invoice separately; "
+                    f"it is payable by <b>{due}</b>. If you decide not to continue, reply to us and nothing is owed. "
+                    f"If the invoice is not paid by then, the account is deactivated (not deleted).")
+        _send_email(u["email"], subj,
+            f"""<div style="font-family:-apple-system,sans-serif;max-width:480px;margin:0 auto;padding:20px">
+            <h2 style="color:#00BCD4">{'Bun venit în Peers' if ro else 'Welcome to Peers'}</h2>
+            <p>{'Abonament' if ro else 'Plan'}: <b>{esc(plan)}</b></p>
+            <p>{body}</p>
+            <p style="color:#888;font-size:12px">— Peers by NetWorth</p></div>""",
+            from_email=MEMBERS_EMAIL)
+    except Exception as e:
+        logging.getLogger("billing").warning(f"member notify failed: {e}")
+
 @api_router.post("/admin/member-numbers/backfill")
 def backfill_member_numbers(admin_user: dict = Depends(get_admin_user)):
     assigned = _ensure_member_numbers()
@@ -3359,6 +3528,9 @@ def delete_user_admin(user_id: str, admin_user: dict = Depends(get_admin_user)):
 class InviteCreate(BaseModel):
     max_uses: Optional[int] = None
     note: Optional[str] = ""
+    tier: Optional[str] = "online"          # online | club
+    billing: Optional[bool] = False          # True = proba 14 zile + factura de platit
+    period_months: Optional[int] = None      # 3 | 6 | 12
 
 @api_router.post("/admin/invites")
 def create_invite(payload: InviteCreate, admin_user: dict = Depends(get_admin_user)):
@@ -3372,7 +3544,10 @@ def create_invite(payload: InviteCreate, admin_user: dict = Depends(get_admin_us
         "used_by": [],
         "note": payload.note or "",
         "created_by": admin_user["email"],
-        "created_at": datetime.utcnow()
+        "created_at": datetime.utcnow(),
+        "tier": payload.tier if payload.tier in ("online", "club") else "online",
+        "billing": bool(payload.billing),
+        "period_months": payload.period_months if payload.period_months in (3, 6, 12) else None,
     }
     db.invite_codes.insert_one(doc)
     doc.pop("_id", None)
@@ -3913,7 +4088,7 @@ def my_track(current_user: dict = Depends(get_current_user)):
     total = len(t.get("milestones", []) or []) or 1
     pct = round(100 * len([m for m in t.get("milestones", []) if m["id"] in done]) / total)
     cohort = list(db.users.find(
-        {"track.id": tid, "id": {"$ne": current_user["id"]}, "is_blocked": {"$ne": True}},
+        {"track.id": tid, "id": {"$ne": current_user["id"]}, "is_blocked": {"$ne": True}, **_billing_visible_q()},
         {"id": 1, "name": 1, "headline": 1, "avatar": 1, "_id": 0}
     ).limit(8))
     return {"track": t, "done": done, "pct": pct, "started_at": cur.get("started_at"), "cohort": cohort}
@@ -3978,7 +4153,7 @@ def get_matches(current_user: dict = Depends(get_current_user)):
         return [name_map.get(s, s.replace("-", " ")) for s in slugs]
 
     candidates = list(db.users.find(
-        {"id": {"$ne": uid}, "is_blocked": {"$ne": True}},
+        {"id": {"$ne": uid}, "is_blocked": {"$ne": True}, **_billing_visible_q()},
         {"id": 1, "name": 1, "headline": 1, "avatar": 1, "looking_for": 1, "can_help_with": 1, "_id": 0}
     ).limit(500))
     help_me, i_help = [], []
@@ -4027,7 +4202,7 @@ def concierge_week(current_user: dict = Depends(get_current_user)):
     conn_ids = _accepted_conn_ids(uid)
     name_map = {t["id"]: t["name"] for t in db.topics.find({}, {"id": 1, "name": 1, "_id": 0})}
     best = None; best_score = 0
-    for u in db.users.find({"id": {"$ne": uid}, "is_blocked": {"$ne": True}},
+    for u in db.users.find({"id": {"$ne": uid}, "is_blocked": {"$ne": True}, **_billing_visible_q()},
                            {"id": 1, "name": 1, "headline": 1, "avatar": 1, "interests": 1, "can_help_with": 1, "looking_for": 1, "_id": 0}).limit(400):
         if u["id"] in conn_ids:
             continue
@@ -4096,7 +4271,7 @@ def concierge_ask(data: AskBody, current_user: dict = Depends(get_current_user))
     def nm(slugs):
         return [name_map.get(s, s.replace("-", " ")) for s in (slugs or [])][:5]
     cands = list(db.users.find(
-        {"id": {"$ne": uid}, "is_blocked": {"$ne": True}},
+        {"id": {"$ne": uid}, "is_blocked": {"$ne": True}, **_billing_visible_q()},
         {"id": 1, "name": 1, "headline": 1, "avatar": 1, "can_help_with": 1, "interests": 1, "_id": 0}
     ).limit(40))
     lines = []
@@ -4245,7 +4420,7 @@ def _at_search_members(me, query: str = "", limit: int = 8):
     names = _agent_topic_names()
     toks = [t for t in _re_agent.findall(r"\w+", (query or "").lower()) if len(t) > 2]
     out = []
-    for u in db.users.find({"id": {"$ne": me["id"]}, "is_blocked": {"$ne": True}},
+    for u in db.users.find({"id": {"$ne": me["id"]}, "is_blocked": {"$ne": True}, **_billing_visible_q()},
                            {"id": 1, "name": 1, "headline": 1, "bio": 1, "location": 1, "skills": 1,
                             "can_help_with": 1, "interests": 1, "looking_for": 1, "membership_tier": 1, "_id": 0}).limit(2000):
         offers = [names.get(s, s.replace("-", " ")) for s in (u.get("can_help_with") or [])]
@@ -4265,7 +4440,7 @@ def _at_search_members(me, query: str = "", limit: int = 8):
     return {"count": len(out), "members": res}
 
 def _at_get_member(me, member_id: str):
-    u = db.users.find_one({"id": member_id, "is_blocked": {"$ne": True}})
+    u = db.users.find_one({"id": member_id, "is_blocked": {"$ne": True}, **_billing_visible_q()})
     if not u:
         return {"error": "Member not found"}
     names = _agent_topic_names()
@@ -4386,7 +4561,7 @@ def _ap_rsvp_event(me, event_id: str):
                           f"{(ev.get('date') or '')[:16]} · {ev.get('city','')}".strip(" ·"))
 
 def _ap_connect(me, member_id: str, note: str = ""):
-    u = db.users.find_one({"id": member_id, "is_blocked": {"$ne": True}})
+    u = db.users.find_one({"id": member_id, "is_blocked": {"$ne": True}, **_billing_visible_q()})
     if not u or member_id == me["id"]:
         return {"error": "Member not found"}
     rel = _agent_rel(me["id"], member_id)
@@ -4706,7 +4881,7 @@ def home_for_you(current_user: dict = Depends(get_current_user)):
     me_need = set(current_user.get("looking_for", []) or [])
     conn_ids = _accepted_conn_ids(uid)
     candidates = list(db.users.find(
-        {"id": {"$ne": uid}, "is_blocked": {"$ne": True}},
+        {"id": {"$ne": uid}, "is_blocked": {"$ne": True}, **_billing_visible_q()},
         {"id": 1, "name": 1, "headline": 1, "avatar": 1, "interests": 1, "can_help_with": 1, "_id": 0}
     ).limit(400))
     scored = []
